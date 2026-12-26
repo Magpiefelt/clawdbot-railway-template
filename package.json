@@ -2,19 +2,20 @@
   "name": "openclaw-railway-template",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@11.0.8",
+  "packageManager": "pnpm@12.31.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=24.16.0"
   },
   "scripts": {
     "dev": "node src/server.js",
     "start": "node src/server.js",
-    "lint": "node -c src/server.js"
+    "lint": "node -c src/server.js && node -c src/upgrade.js",
+    "test": "node --test"
   },
   "dependencies": {
-    "express": "^5.1.0",
+    "express": "^5.3.0",
     "http-proxy": "^1.18.1",
-    "node-pty": "^1.0.0",
-    "ws": "^8.18.0"
+    "node-pty": "^1.1.0",
+    "ws": "^8.23.4"
   }
 }

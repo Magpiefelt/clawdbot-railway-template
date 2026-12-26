@@ -5,6 +5,8 @@ builder = "dockerfile"
 healthcheckPath = "/setup/healthz"
 healthcheckTimeout = 300
 restartPolicyType = "on_failure"
+# Lets the gateway close its databases before a redeploy replaces it.
+drainingSeconds = 15
 
 [variables]
 PORT = "8080"

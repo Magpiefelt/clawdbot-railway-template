@@ -1,76 +1,40 @@
 # OpenClaw Version Control
 
-The template supports flexible OpenClaw version control via the `OPENCLAW_VERSION` build argument / environment variable.
+The OpenClaw version is pinned in the `Dockerfile` (`npm install -g ... openclaw@<version>`).
+OpenClaw's self-updater is turned off: a container that updated itself would lose
+the update on the next redeploy.
 
-## Default Behavior — Auto-Detection
+## Bumping the version
 
-When `OPENCLAW_VERSION` is **not set**, the Dockerfile automatically detects the latest stable release using a 3-tier cascade:
+1. Change the version in the `Dockerfile`. Check `npm view openclaw engines` in
+   case the base image needs a newer Node.
+2. Build and run the image against a copy of real state, not only a fresh volume.
+   Most upgrade problems are in migrating existing config.
+3. Redeploy. On first boot the wrapper runs `openclaw doctor --fix` once for the
+   new version, then starts the gateway.
 
-1. **GitHub Releases API** (`/releases/latest`) — queries `https://api.github.com/repos/openclaw/openclaw/releases/latest` with a 10-second timeout. This endpoint always returns the latest full release and automatically excludes pre-releases and drafts.
-2. **`git ls-remote` tag detection** — if the API is unavailable (network issue, rate limit), falls back to `git ls-remote --tags --sort=-v:refname` which lists tags in descending version order and filters out pre-release tags (those containing a hyphen, e.g., `-beta.1`).
-3. **`main` branch** — final fallback if both detection methods fail, with a warning in the build log that the build may be unstable.
+## Upgrading very old state
 
-This means a one-click Railway deployment will always use the latest stable release without any manual configuration.
+OpenClaw refuses to migrate state written before July 2026 directly. When the
+wrapper finds state older than `BRIDGE_VERSION` in `src/upgrade.js`, it:
 
-## Manual Override — Pinning a Specific Version
+1. Backs up the state directory to `/data/openclaw-backups/`.
+2. Installs OpenClaw 2026.9.5 temporarily and runs its doctor.
+3. Runs the current version's doctor, checks the config is valid, and starts the
+   gateway.
 
-To pin to a specific OpenClaw release, set `OPENCLAW_VERSION` to any valid Git tag or branch name.
+This happens once and takes a few minutes. The volume needs about 1 GB free for
+the plugin packages. Progress is in the deploy logs under `[upgrade]`.
 
-### Railway Configuration
+If a step fails, the gateway stays down, `/setup/healthz` reports
+`"upgradeError": true`, and the logs say why. Redeploy to retry.
 
-1. Go to your Railway service → Variables
-2. Add a new variable:
-   - Name: `OPENCLAW_VERSION`
-   - Value: `v2026.2.15` (or any valid Git tag/branch)
-3. Redeploy the service
+## Rolling back
 
-Railway automatically passes environment variables as build args, so no additional configuration is needed.
+Migrated state does not work with the old version. To go back, stop the service,
+restore the backup, and redeploy the old commit:
 
-## Use Cases
-
-### Default — Latest Stable Release (Recommended for most users)
-```
-(Leave OPENCLAW_VERSION unset)
-```
-The build auto-detects and uses the latest stable release. Safe for production deployments.
-
-### Pin to a Specific Stable Release
-```
-OPENCLAW_VERSION=v2026.2.15
-```
-Use this when you need reproducible builds or want to stay on a known-good version.
-
-### Test a Specific Branch or Pre-release
-```
-OPENCLAW_VERSION=feature-branch-name
-OPENCLAW_VERSION=v2026.2.19-beta.1
-```
-Useful for testing unreleased features. Note: pre-releases are explicitly excluded from auto-detection.
-
-## Local Development
-
-When building locally, override with:
 ```bash
-docker build --build-arg OPENCLAW_VERSION=v2026.2.16 .
-```
-
-Or leave unset to exercise the same auto-detection path as Railway:
-```bash
-docker build -t openclaw-railway-template .
-```
-
-## Finding Available Versions
-
-List all stable OpenClaw release tags (no pre-releases):
-```bash
-git ls-remote --tags --sort=-v:refname https://github.com/openclaw/openclaw.git 'v*' \
-  | grep -v '\^{}' \
-  | grep -v -- '-' \
-  | sed 's|.*refs/tags/||'
-```
-
-Or via the GitHub Releases API (same source as Tier 1 detection):
-```bash
-curl -s "https://api.github.com/repos/openclaw/openclaw/releases/latest" \
-  | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['tag_name'])"
+mv /data/.openclaw /data/.openclaw.failed
+tar -xzf /data/openclaw-backups/pre-2026.9.5-<timestamp>.tar.gz -C /data
 ```

@@ -523,8 +523,8 @@
 
           <div class="form-group">
             <label class="label">Model</label>
-            <input x-model="model" type="text" placeholder="e.g. openai/gpt-4.1, anthropic/claude-sonnet-4" class="input" />
-            <p class="form-hint">Format: provider/model-name</p>
+            <input x-model="model" type="text" placeholder="Leave empty for the provider's default" class="input" />
+            <p class="form-hint">Format: <code class="code-inline">provider/model-name</code>, e.g. <code class="code-inline">anthropic/claude-sonnet-5-6</code></p>
           </div>
         </div>
       </div>
@@ -679,7 +679,7 @@
               <div class="device-pending">
                 <div class="min-w-0 flex-1">
                   <p class="device-pending-id truncate" x-text="req.requestId || req.id"></p>
-                  <p x-show="req.createdAt" class="device-pending-date" x-text="req.createdAt ? new Date(req.createdAt).toLocaleString() : ''"></p>
+                  <p x-show="req.ts" class="device-pending-date" x-text="req.ts ? new Date(req.ts).toLocaleString() : ''"></p>
                 </div>
                 <div class="device-actions">
                   <button @click="approveDevice(req.requestId || req.id)" :disabled="devicesLoading" class="btn-emerald">Approve</button>

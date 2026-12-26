@@ -82,31 +82,6 @@ if [ -f "$BOOT_ACPX" ]; then
   gosu openclaw bash "$BOOT_ACPX" || echo "[entrypoint] WARNING: boot-acpx exited with code $?"
 else
   echo "[entrypoint] No boot-acpx found at $BOOT_ACPX"
-  # ── Fallback: configure acpx directly if baked into image ──
-  if command -v acpx >/dev/null 2>&1; then
-    echo "[entrypoint] acpx binary found, configuring plugins.allow..."
-    CONFIG="/data/.openclaw/openclaw.json"
-    if [ -f "$CONFIG" ]; then
-      gosu openclaw python3 -c "
-import json, sys
-try:
-    with open('$CONFIG') as f:
-        cfg = json.load(f)
-    plugins = cfg.setdefault('plugins', {})
-    allow = plugins.get('allow', [])
-    if 'acpx' not in allow:
-        allow.append('acpx')
-        plugins['allow'] = allow
-        with open('$CONFIG', 'w') as f:
-            json.dump(cfg, f, indent=2)
-        print('[entrypoint] Added acpx to plugins.allow')
-    else:
-        print('[entrypoint] acpx already in plugins.allow')
-except Exception as e:
-    print(f'[entrypoint] WARNING: Failed to update config: {e}', file=sys.stderr)
-" || echo "[entrypoint] WARNING: Failed to configure acpx"
-    fi
-  fi
 fi
 
 exec gosu openclaw node src/server.js
