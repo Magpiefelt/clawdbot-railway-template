@@ -15,7 +15,7 @@ This template exposes your OpenClaw gateway to the public internet.
 
 ## Requirements
 
-About 2 GB of memory (the gateway idles around 1.5 GB) and a volume with at least 2 GB free.
+4 GB of memory (the gateway uses about 2.5 GB, and at 2 GB it is killed mid-chat) and a volume with at least 2 GB free.
 
 ## Who Can Reach What
 

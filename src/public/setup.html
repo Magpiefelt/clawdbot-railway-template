@@ -139,8 +139,8 @@
 
       async approvePairing() {
         const channel = this.pairingChannel.trim().toLowerCase();
-        if (channel !== 'telegram' && channel !== 'discord') {
-          alert('Channel must be "telegram" or "discord"');
+        if (!channel) {
+          alert('Please select a channel');
           return;
         }
         const code = this.pairingCode.trim();
@@ -333,15 +333,12 @@
     }));
   });
   </script>
-  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.8/dist/cdn.min.js"></script>
+  <script defer src="/setup/vendor/alpine.js"></script>
 </head>
 <body x-data="setupApp()">
   <div class="container">
     <div class="logo-wrap">
-      <picture>
-        <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/openclaw/openclaw/main/docs/assets/openclaw-logo-text-dark.png">
-        <img src="https://raw.githubusercontent.com/openclaw/openclaw/main/docs/assets/openclaw-logo-text.png" alt="OpenClaw" class="logo-img">
-      </picture>
+      <span class="logo-text">🦞 OpenClaw</span>
     </div>
     <div style="margin-bottom:1.5rem;padding:0.75rem 1rem;border:1px solid #ef4444;border-radius:0.5rem;background:var(--bg-card)">
       <p style="font-size:0.75rem;color:var(--text-mid);line-height:1.5;margin:0">
@@ -387,7 +384,7 @@
               </div>
               <span class="action-title">Approve Channel Access</span>
             </div>
-            <p class="action-desc">Grant DM access to users who have requested access on Telegram or Discord.</p>
+            <p class="action-desc">Grant DM access to users who have requested access on Telegram, Discord or Slack.</p>
             <button @click="openPairingModal()" :disabled="loading" class="action-btn">
               Approve Channel Access
             </button>
@@ -739,6 +736,7 @@
             <option value="">Select channel...</option>
             <option value="telegram">Telegram</option>
             <option value="discord">Discord</option>
+            <option value="slack">Slack</option>
           </select>
         </div>
         <div class="form-group">

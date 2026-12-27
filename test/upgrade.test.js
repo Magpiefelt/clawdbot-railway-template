@@ -179,3 +179,22 @@ test("normalizeConfig drops heartbeat only once state is migrated", () => {
   normalizeConfig(migrated, { migrated: true });
   assert.equal(migrated.agents.defaults.heartbeat, undefined);
 });
+
+test("undoes what the workspace scripts re-add on every boot", () => {
+  const boot = () => ({
+    agents: { defaults: { heartbeat: { lightContext: true } } },
+    tools: { exec: { mode: "full", ask: "off" }, web: { search: { provider: "gemini" } } },
+  });
+
+  const migrated = boot();
+  normalizeConfig(migrated, { migrated: true });
+  assert.equal(migrated.agents.defaults.heartbeat, undefined);
+  assert.deepEqual(migrated.tools.exec, { mode: "full" });
+  assert.deepEqual(migrated.plugins.entries.google, { enabled: true });
+
+  // The first migration still needs the originals to convert them.
+  const old = boot();
+  normalizeConfig(old);
+  assert.ok(old.agents.defaults.heartbeat);
+  assert.equal(old.tools.exec.ask, "off");
+});

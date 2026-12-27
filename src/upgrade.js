@@ -52,6 +52,15 @@ export function normalizeConfig(
     changes.push("removed retired agents.defaults.heartbeat");
   }
 
+  // config-patch.sh also re-adds exec.ask, which cannot be combined with the
+  // exec.mode it was converted to, and drops the plugin Gemini search needs.
+  // Left alone, either means a slow doctor run on every boot.
+  const exec = cfg.tools?.exec;
+  if (migrated && exec?.mode && "ask" in exec) {
+    delete exec.ask;
+    changes.push("removed retired tools.exec.ask");
+  }
+
   const plugins = (cfg.plugins ??= {});
 
   // A non-empty allowlist blocks every plugin not on it. Discord and Slack are
@@ -76,6 +85,11 @@ export function normalizeConfig(
   }
 
   const entries = (plugins.entries ??= {});
+  if (migrated && cfg.tools?.web?.search?.provider === "gemini" && !entries.google) {
+    entries.google = { enabled: true };
+    changes.push("enabled plugins.entries.google for web search");
+  }
+
   const acpx = (entries.acpx ??= {});
   if (!acpx.enabled) {
     acpx.enabled = true;

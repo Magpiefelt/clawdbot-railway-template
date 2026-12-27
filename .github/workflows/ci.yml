@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: corepack enable && pnpm install --frozen-lockfile
+      - run: npm run lint
+      - run: npm test
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t wrapper .
+      - name: Image starts and serves the setup page
+        run: |
+          docker run -d --name wrapper -p 8080:8080 -e SETUP_PASSWORD=ci wrapper
+          curl --retry 30 --retry-delay 2 --retry-all-errors -sf localhost:8080/setup/healthz
+          curl -sf -u x:ci localhost:8080/setup/api/status | grep -q openclawVersion
+      - if: failure()
+        run: docker logs wrapper

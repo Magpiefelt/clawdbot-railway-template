@@ -25,26 +25,24 @@ chown openclaw:openclaw /data/workspace
 
 # ── Clone/update workspace repo if not present ─────────────────
 WORKSPACE_REPO="https://github.com/Magpiefelt/openclaw-workspace.git"
+# The repo is private, so both the first clone and later updates need the token.
+if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
+  gosu openclaw bash -lc 'git config --global credential.helper store; umask 077; printf "https://oauth2:%s@github.com\n" "${GITHUB_TOKEN:-${GH_TOKEN:-}}" > "$HOME/.git-credentials"' || true
+fi
+export GIT_TERMINAL_PROMPT=0
 if [ ! -f /data/workspace/bootstrap.sh ]; then
   echo "[entrypoint] Workspace bootstrap not found. Cloning workspace repo..."
-  if command -v git >/dev/null 2>&1; then
-    # Clone into a temp dir and copy files to workspace
-    TMPWS=$(mktemp -d)
-    git clone --depth 1 "$WORKSPACE_REPO" "$TMPWS" 2>/dev/null && {
-      cp -a "$TMPWS"/* /data/workspace/ 2>/dev/null || true
-      cp -a "$TMPWS"/.* /data/workspace/ 2>/dev/null || true
-      rm -rf "$TMPWS"
-      chown -R openclaw:openclaw /data/workspace
-      echo "[entrypoint] Workspace repo cloned to /data/workspace"
-    } || echo "[entrypoint] WARNING: Failed to clone workspace repo"
+  # Clone into a temp dir and copy files to workspace
+  TMPWS=$(gosu openclaw mktemp -d)
+  if gosu openclaw git clone --depth 1 "$WORKSPACE_REPO" "$TMPWS"; then
+    gosu openclaw cp -a "$TMPWS"/. /data/workspace/
+    echo "[entrypoint] Workspace repo cloned to /data/workspace"
   else
-    echo "[entrypoint] git not available, skipping workspace clone"
+    echo "[entrypoint] WARNING: Could not clone the workspace repo. If it is private, set GITHUB_TOKEN."
   fi
+  rm -rf "$TMPWS"
 elif [ -d /data/workspace/.git ] && [ "${OPENCLAW_WORKSPACE_AUTO_PULL:-1}" != "0" ]; then
   echo "[entrypoint] Workspace git checkout found. Checking for upstream updates..."
-  if [ -n "${GITHUB_TOKEN:-${GH_TOKEN:-}}" ]; then
-    gosu openclaw bash -lc 'git config --global credential.helper store; umask 077; printf "https://oauth2:%s@github.com\n" "${GITHUB_TOKEN:-${GH_TOKEN:-}}" > "$HOME/.git-credentials"' || true
-  fi
   WORKSPACE_BRANCH=$(gosu openclaw git -C /data/workspace symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##' || true)
   if [ -z "$WORKSPACE_BRANCH" ]; then
     WORKSPACE_BRANCH=$(gosu openclaw git -C /data/workspace rev-parse --abbrev-ref HEAD 2>/dev/null || echo main)

@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 
 import express from "express";
 import httpProxy from "http-proxy";
@@ -21,6 +23,8 @@ const WORKSPACE_DIR =
 
 const SETUP_PASSWORD = process.env.SETUP_PASSWORD?.trim();
 
+const NODE_MODULES = path.join(process.cwd(), "node_modules");
+
 const LOG_FILE = path.join(STATE_DIR, "server.log");
 const LOG_RING_BUFFER_MAX = 1000;
 const MAX_LOG_FILE_SIZE = 5 * 1024 * 1024;
@@ -38,7 +42,11 @@ function writeLog(level, category, message) {
         ? console.warn
         : console.log;
   consoleFn(line);
+  recordLogLine(line);
+}
 
+// Everything that should show up on the /logs page goes through here.
+function recordLogLine(line) {
   logRingBuffer.push(line);
   if (logRingBuffer.length > LOG_RING_BUFFER_MAX) {
     logRingBuffer.shift();
@@ -69,6 +77,8 @@ const log = {
   warn: (category, message) => writeLog("WARN", category, message),
   error: (category, message) => writeLog("ERROR", category, message),
 };
+
+const GATEWAY_TOKEN_FROM_ENV = Boolean(process.env.OPENCLAW_GATEWAY_TOKEN?.trim());
 
 function resolveGatewayToken() {
   const envTok = process.env.OPENCLAW_GATEWAY_TOKEN?.trim();
@@ -181,6 +191,7 @@ async function syncAllowedOrigins() {
 let gatewayProc = null;
 let gatewayStarting = null;
 let gatewayPaused = false;
+let gatewayRestartDelayMs = 2000;
 let shuttingDown = false;
 
 // Existing state is migrated once per process, before the first gateway start.
@@ -217,12 +228,16 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const GATEWAY_READY_TIMEOUT_MS = 180_000;
+
 async function waitForGatewayReady(opts = {}) {
-  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const timeoutMs = opts.timeoutMs ?? GATEWAY_READY_TIMEOUT_MS;
   const start = Date.now();
   const endpoints = ["/openclaw", "/openclaw", "/", "/health"];
 
   while (Date.now() - start < timeoutMs) {
+    // The exit handler schedules the next attempt.
+    if (!gatewayProc) return false;
     for (const endpoint of endpoints) {
       try {
         const res = await fetch(`${GATEWAY_TARGET}${endpoint}`, {
@@ -254,9 +269,6 @@ async function startGateway() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
 
-  const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop", "--force"]));
-  log.info("gateway", `stop existing gateway exit=${stopResult.code}`);
-
   const args = [
     "gateway",
     "run",
@@ -272,13 +284,23 @@ async function startGateway() {
   ];
 
   gatewayProc = childProcess.spawn(OPENCLAW_NODE, clawArgs(args), {
-    stdio: "inherit",
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
       OPENCLAW_STATE_DIR: STATE_DIR,
       OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,
     },
   });
+
+  for (const [source, target] of [
+    [gatewayProc.stdout, process.stdout],
+    [gatewayProc.stderr, process.stderr],
+  ]) {
+    readline.createInterface({ input: source }).on("line", (line) => {
+      target.write(`${line}\n`);
+      recordLogLine(stripVTControlCharacters(line));
+    });
+  }
 
   const safeArgs = args.map((arg, i) =>
     args[i - 1] === "--token" ? "[REDACTED]" : arg
@@ -296,15 +318,17 @@ async function startGateway() {
   gatewayProc.on("exit", (code, signal) => {
     log.error("gateway", `exited code=${code} signal=${signal}`);
     gatewayProc = null;
-    if (!shuttingDown && isConfigured()) {
-      log.info("gateway", "scheduling auto-restart in 2s...");
+    if (!shuttingDown && !gatewayPaused && isConfigured()) {
+      const delay = gatewayRestartDelayMs;
+      gatewayRestartDelayMs = Math.min(delay * 2, 60_000);
+      log.info("gateway", `scheduling auto-restart in ${delay / 1000}s...`);
       setTimeout(() => {
         if (!shuttingDown && !gatewayProc && isConfigured()) {
           ensureGatewayRunning().catch((err) => {
             log.error("gateway", `auto-restart failed: ${err.message}`);
           });
         }
-      }, 2000);
+      }, delay);
     }
   });
 }
@@ -318,10 +342,11 @@ async function ensureGatewayRunning() {
       await ensureStatePrepared();
       await syncAllowedOrigins();
       await startGateway();
-      const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
+      const ready = await waitForGatewayReady();
       if (!ready) {
-        throw new Error("Gateway did not become ready in time");
+        throw new Error("Gateway did not become ready");
       }
+      gatewayRestartDelayMs = 2000;
     })().finally(() => {
       gatewayStarting = null;
     });
@@ -372,7 +397,7 @@ async function withGatewayPaused(fn) {
 const setupRateLimiter = {
   attempts: new Map(),
   windowMs: 60_000,
-  maxAttempts: 50,
+  maxAttempts: 10,
   cleanupInterval: setInterval(function () {
     const now = Date.now();
     for (const [ip, data] of setupRateLimiter.attempts) {
@@ -383,27 +408,65 @@ const setupRateLimiter = {
   }, 60_000),
 
   isRateLimited(ip) {
+    const data = this.attempts.get(ip);
+    return (
+      data !== undefined &&
+      Date.now() - data.windowStart <= this.windowMs &&
+      data.count >= this.maxAttempts
+    );
+  },
+
+  recordFailure(ip) {
     const now = Date.now();
     const data = this.attempts.get(ip);
     if (!data || now - data.windowStart > this.windowMs) {
       this.attempts.set(ip, { windowStart: now, count: 1 });
-      return false;
+    } else {
+      data.count++;
     }
-    data.count++;
-    return data.count > this.maxAttempts;
   },
 };
 
-function hasSetupPassword(req) {
-  if (!SETUP_PASSWORD) return false;
+// Behind Railway every connection comes from its proxy, which reports the
+// visitor in X-Real-IP. Anywhere else a visitor could fake that header.
+const ON_RAILWAY = Boolean(process.env.RAILWAY_ENVIRONMENT_ID);
+
+function clientIp(req) {
+  return (
+    (ON_RAILWAY && req.headers["x-real-ip"]) ||
+    req.socket?.remoteAddress ||
+    "unknown"
+  );
+}
+
+// Returns "ok", "limited" (too many wrong passwords from this visitor),
+// "wrong", or "missing" when the request carries no password at all.
+function checkSetupPassword(req) {
   const [scheme, encoded] = (req.headers.authorization || "").split(" ");
-  if (scheme !== "Basic" || !encoded) return false;
+  if (!SETUP_PASSWORD || scheme !== "Basic" || !encoded) return "missing";
+  const ip = clientIp(req);
+  if (setupRateLimiter.isRateLimited(ip)) return "limited";
   const decoded = Buffer.from(encoded, "base64").toString("utf8");
   const idx = decoded.indexOf(":");
   const password = idx >= 0 ? decoded.slice(idx + 1) : "";
   const passwordHash = crypto.createHash("sha256").update(password).digest();
   const expectedHash = crypto.createHash("sha256").update(SETUP_PASSWORD).digest();
-  return crypto.timingSafeEqual(passwordHash, expectedHash);
+  if (crypto.timingSafeEqual(passwordHash, expectedHash)) return "ok";
+  setupRateLimiter.recordFailure(ip);
+  return "wrong";
+}
+
+// Browsers attach a remembered password to requests that other websites
+// trigger, so a valid password alone doesn't show the owner meant to send it.
+function isCrossSite(req) {
+  const site = req.headers["sec-fetch-site"];
+  if (site) return site !== "same-origin" && site !== "none";
+  return req.headers.origin !== undefined && !isOwnOrigin(req);
+}
+
+function isOwnOrigin(req) {
+  const { origin, host } = req.headers;
+  return URL.canParse(origin) && new URL(origin).host === host;
 }
 
 function requireSetupAuth(req, res, next) {
@@ -416,12 +479,14 @@ function requireSetupAuth(req, res, next) {
       );
   }
 
-  const ip = req.ip || req.socket?.remoteAddress || "unknown";
-  if (setupRateLimiter.isRateLimited(ip)) {
+  // These pages hold admin controls, so no other site may embed them.
+  res.set("X-Frame-Options", "DENY");
+
+  const result = checkSetupPassword(req);
+  if (result === "limited") {
     return res.status(429).type("text/plain").send("Too many requests. Try again later.");
   }
-
-  if (!hasSetupPassword(req)) {
+  if (result !== "ok") {
     res.set("WWW-Authenticate", 'Basic realm="OpenClaw Setup"');
     return res.status(401).send("Auth required");
   }
@@ -430,6 +495,12 @@ function requireSetupAuth(req, res, next) {
 
 const app = express();
 app.disable("x-powered-by");
+app.use("/setup/api", (req, res, next) => {
+  if (isCrossSite(req)) {
+    return res.status(403).json({ ok: false, error: "Cross-site request refused" });
+  }
+  return next();
+});
 // Only the wrapper's own API: parsing consumes the body, so a parsed request
 // could no longer be proxied to the gateway.
 app.use("/setup/api", express.json({ limit: "1mb" }));
@@ -437,6 +508,18 @@ app.use("/setup/api", express.json({ limit: "1mb" }));
 app.get("/styles.css", (_req, res) => {
   res.sendFile(path.join(process.cwd(), "src", "public", "styles.css"));
 });
+
+for (const [route, file] of [
+  ["alpine.js", "alpinejs/dist/cdn.min.js"],
+  ["xterm.js", "@xterm/xterm/lib/xterm.js"],
+  ["xterm.css", "@xterm/xterm/css/xterm.css"],
+  ["addon-fit.js", "@xterm/addon-fit/lib/addon-fit.js"],
+  ["addon-web-links.js", "@xterm/addon-web-links/lib/addon-web-links.js"],
+]) {
+  app.get(`/setup/vendor/${route}`, (_req, res) => {
+    res.sendFile(path.join(NODE_MODULES, file));
+  });
+}
 
 app.get("/healthz", async (_req, res) => {
   let gateway = "unconfigured";
@@ -829,7 +912,7 @@ app.get("/setup/api/debug", requireSetupAuth, async (_req, res) => {
       stateDir: STATE_DIR,
       workspaceDir: WORKSPACE_DIR,
       configPath: configPath(),
-      gatewayTokenFromEnv: Boolean(process.env.OPENCLAW_GATEWAY_TOKEN?.trim()),
+      gatewayTokenFromEnv: GATEWAY_TOKEN_FROM_ENV,
       gatewayTokenPersisted: fs.existsSync(
         path.join(STATE_DIR, "gateway.token"),
       ),
@@ -966,24 +1049,10 @@ app.get("/setup/api/export", requireSetupAuth, async (_req, res) => {
       return res.status(500).json({ ok: false, error: "Failed to create export archive.", output: result.output });
     }
 
-    const stat = fs.statSync(tmpZip);
-    res.set({
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${zipName}"`,
-      "Content-Length": String(stat.size),
-    });
-
-    const stream = fs.createReadStream(tmpZip);
-    stream.pipe(res);
-    stream.on("end", () => {
-      try { fs.rmSync(tmpZip, { force: true }); } catch {}
-    });
-    stream.on("error", (err) => {
-      log.error("export", `stream error: ${err.message}`);
-      try { fs.rmSync(tmpZip, { force: true }); } catch {}
-      if (!res.headersSent) {
-        res.status(500).json({ ok: false, error: "Stream error during export." });
-      }
+    // Runs once the download finishes or the browser gives up on it.
+    res.download(tmpZip, zipName, (err) => {
+      fs.rmSync(tmpZip, { force: true });
+      if (err) log.warn("export", `download did not finish: ${err.message}`);
     });
   } catch (err) {
     try { fs.rmSync(tmpZip, { force: true }); } catch {}
@@ -1184,10 +1253,7 @@ proxy.on("error", (err, _req, res) => {
 // Custom domains are not in allowedOrigins, so same-origin requests are mapped
 // to the origin that is. Foreign origins pass through for the gateway to reject.
 function mapOrigin(proxyReq, req) {
-  if (!URL.canParse(req.headers.origin)) return;
-  if (new URL(req.headers.origin).host === req.headers.host) {
-    proxyReq.setHeader("Origin", PROXY_ORIGIN);
-  }
+  if (isOwnOrigin(req)) proxyReq.setHeader("Origin", PROXY_ORIGIN);
 }
 
 // The gateway token grants full admin access, so it is only attached for callers
@@ -1195,8 +1261,7 @@ function mapOrigin(proxyReq, req) {
 // clients) is proxied as-is and authenticated by the gateway itself.
 // WebSocket clients authenticate inside the connection, not with a header.
 proxy.on("proxyReq", (proxyReq, req) => {
-  const crossSite = req.headers["sec-fetch-site"] === "cross-site";
-  if (hasSetupPassword(req) && !crossSite) {
+  if (req.hasSetupPassword && !isCrossSite(req)) {
     proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
   }
   mapOrigin(proxyReq, req);
@@ -1211,42 +1276,24 @@ app.get("/openclaw", requireSetupAuth, (_req, res, next) => {
   return res.redirect(`/#token=${OPENCLAW_GATEWAY_TOKEN}`);
 });
 
-app.use(async (req, res) => {
-  // Password guesses here must hit the same limit as guesses against /setup.
-  const triedPassword = req.headers.authorization?.startsWith("Basic ");
-  if (triedPassword && !hasSetupPassword(req)) {
-    const ip = req.ip || req.socket?.remoteAddress || "unknown";
-    if (setupRateLimiter.isRateLimited(ip)) {
-      return res.status(429).type("text/plain").send("Too many requests. Try again later.");
-    }
+app.use((req, res) => {
+  const result = checkSetupPassword(req);
+  if (result === "limited") {
+    return res.status(429).type("text/plain").send("Too many requests. Try again later.");
   }
+  req.hasSetupPassword = result === "ok";
 
   if (!isConfigured() && !req.path.startsWith("/setup")) {
     return res.redirect("/setup");
   }
 
-  if (isConfigured()) {
-    if (!isGatewayReady()) {
-      // Migrating old state can take minutes; don't hold requests open for it.
-      if (!statePrepared) {
-        return res
-          .status(503)
-          .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
-      }
-      try {
-        await ensureGatewayRunning();
-      } catch {
-        return res
-          .status(503)
-          .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
-      }
-
-      if (!isGatewayReady()) {
-        return res
-          .status(503)
-          .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
-      }
-    }
+  // Boot and the exit handler own (re)starts, which can take minutes when old
+  // state is migrated, so requests are not held open for them.
+  if (!isGatewayReady()) {
+    return res
+      .status(503)
+      .set("Retry-After", "5")
+      .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
   }
 
   return proxy.web(req, res, { target: GATEWAY_TARGET });
@@ -1267,46 +1314,37 @@ const server = app.listen(PORT, () => {
 
 const tuiWss = createTuiWebSocketServer(server);
 
-server.on("upgrade", async (req, socket, head) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+function refuseUpgrade(socket, status, headers = "") {
+  socket.end(`HTTP/1.1 ${status}\r\n${headers}Connection: close\r\n\r\n`);
+}
 
-  if (url.pathname === "/tui/ws") {
-    if (!ENABLE_WEB_TUI) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
+server.on("upgrade", (req, socket, head) => {
+  if (req.url.split("?")[0] === "/tui/ws") {
+    if (!ENABLE_WEB_TUI || isCrossSite(req)) {
+      return refuseUpgrade(socket, "403 Forbidden");
     }
-
-    if (!hasSetupPassword(req)) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"OpenClaw TUI\"\r\n\r\n");
-      socket.destroy();
-      return;
+    const result = checkSetupPassword(req);
+    if (result === "limited") {
+      return refuseUpgrade(socket, "429 Too Many Requests");
     }
-
-    if (activeTuiSession) {
-      socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
-      socket.destroy();
-      return;
+    if (result !== "ok") {
+      return refuseUpgrade(
+        socket,
+        "401 Unauthorized",
+        'WWW-Authenticate: Basic realm="OpenClaw TUI"\r\n',
+      );
     }
+    if (activeTuiSession) return refuseUpgrade(socket, "409 Conflict");
 
-    tuiWss.handleUpgrade(req, socket, head, (ws) => {
+    return tuiWss.handleUpgrade(req, socket, head, (ws) => {
       tuiWss.emit("connection", ws, req);
     });
-    return;
   }
 
-  if (!isConfigured()) {
-    socket.destroy();
-    return;
+  if (!isGatewayReady()) {
+    return refuseUpgrade(socket, "503 Service Unavailable");
   }
-  try {
-    await ensureGatewayRunning();
-  } catch (err) {
-    log.warn("websocket", `gateway not ready: ${err.message}`);
-    socket.destroy();
-    return;
-  }
-  proxy.ws(req, socket, head, { target: GATEWAY_TARGET });
+  return proxy.ws(req, socket, head, { target: GATEWAY_TARGET });
 });
 
 async function gracefulShutdown(signal) {

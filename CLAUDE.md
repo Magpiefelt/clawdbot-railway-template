@@ -24,7 +24,7 @@ npm start
 # Syntax check
 npm run lint
 
-# Unit tests (state upgrade logic)
+# Tests: state upgrade logic, and the real server against a fake OpenClaw
 npm test
 ```
 
@@ -142,7 +142,8 @@ New browsers also need a one-time device approval (Manage Devices in `/setup`).
 Check logs for:
 - `[gateway] starting with command: ...`
 - `[gateway] ready at <endpoint>`
-- `[gateway] failed to become ready after 20000ms`
+- `[gateway] failed to become ready after 180 seconds`
+- Gateway output is also on the `/logs` page
 
 If gateway doesn't start:
 - Verify `openclaw.json` exists and is valid JSON
@@ -194,7 +195,9 @@ This avoids repeatedly reading large files and provides instant context about th
 2. **Channels are written via `config set --json`, not `channels add`** → avoids CLI version incompatibilities
 3. **Gateway readiness check polls multiple endpoints** (`/openclaw`, `/`, `/health`) → some builds only expose certain routes
 4. **Discord bots require MESSAGE CONTENT INTENT** → document this in setup wizard
-5. **Gateway spawn inherits stdio** → logs appear in wrapper output
+5. **Gateway output is piped through the wrapper** → it goes to the container logs and the `/logs` page
 6. **Only one process may own the state directory** → doctor, export and reset run through `withGatewayPaused()`; they fail or read inconsistent data while the gateway is up
 7. **`express.json()` is scoped to `/setup/api`** → parsing a body consumes it, and a proxied request would then hang
-8. **Workspace boot scripts edit `openclaw.json` on every boot** → they can re-add settings OpenClaw has retired; `normalizeConfig()` in src/upgrade.js removes them
+8. **Browsers replay the saved Basic login on requests other sites trigger** → check `isCrossSite()` wherever the password grants something
+9. **Only boot and the gateway exit handler start the gateway** → requests get the loading page until it is ready
+10. **Workspace boot scripts edit `openclaw.json` on every boot** → they can re-add settings OpenClaw has retired; `normalizeConfig()` in src/upgrade.js removes them
