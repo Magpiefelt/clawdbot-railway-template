@@ -74,8 +74,8 @@ img { max-width: 100%; height: auto; }
   margin-bottom: 1.5rem;
 }
 
-.logo-img { max-width: 280px; }
-.logo-img-sm { max-width: 200px; }
+.logo-text { font-size: 2rem; font-weight: 700; letter-spacing: -0.025em; }
+.logo-text-sm { font-size: 1rem; }
 
 .page-title {
   font-size: 1.5rem;
@@ -968,8 +968,6 @@ img { max-width: 100%; height: auto; }
   align-items: center;
   gap: 0.75rem;
 }
-
-.tui-logo { height: 1.5rem; }
 
 .tui-label {
   color: #737373;

@@ -3,11 +3,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import readline from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 
 import express from "express";
 import httpProxy from "http-proxy";
 import pty from "node-pty";
 import { WebSocketServer } from "ws";
+
+import { prepareState } from "./upgrade.js";
 
 const PORT = Number.parseInt(process.env.PORT ?? "8080", 10);
 const STATE_DIR =
@@ -18,6 +22,8 @@ const WORKSPACE_DIR =
   path.join(STATE_DIR, "workspace");
 
 const SETUP_PASSWORD = process.env.SETUP_PASSWORD?.trim();
+
+const NODE_MODULES = path.join(process.cwd(), "node_modules");
 
 const LOG_FILE = path.join(STATE_DIR, "server.log");
 const LOG_RING_BUFFER_MAX = 1000;
@@ -36,7 +42,11 @@ function writeLog(level, category, message) {
         ? console.warn
         : console.log;
   consoleFn(line);
+  recordLogLine(line);
+}
 
+// Everything that should show up on the /logs page goes through here.
+function recordLogLine(line) {
   logRingBuffer.push(line);
   if (logRingBuffer.length > LOG_RING_BUFFER_MAX) {
     logRingBuffer.shift();
@@ -68,6 +78,8 @@ const log = {
   error: (category, message) => writeLog("ERROR", category, message),
 };
 
+const GATEWAY_TOKEN_FROM_ENV = Boolean(process.env.OPENCLAW_GATEWAY_TOKEN?.trim());
+
 function resolveGatewayToken() {
   const envTok = process.env.OPENCLAW_GATEWAY_TOKEN?.trim();
   if (envTok) return envTok;
@@ -92,6 +104,11 @@ function resolveGatewayToken() {
 
 const OPENCLAW_GATEWAY_TOKEN = resolveGatewayToken();
 process.env.OPENCLAW_GATEWAY_TOKEN = OPENCLAW_GATEWAY_TOKEN;
+
+// The image owns the OpenClaw version and this process owns the gateway, so
+// OpenClaw must not update itself or hand restarts to a detached child.
+process.env.OPENCLAW_NO_AUTO_UPDATE = "1";
+process.env.OPENCLAW_NO_RESPAWN = "1";
 
 let cachedOpenclawVersion = null;
 let cachedChannelsHelp = null;
@@ -148,11 +165,12 @@ function isConfigured() {
   }
 }
 
-async function syncAllowedOrigins() {
-  const publicDomain = process.env.RAILWAY_PUBLIC_DOMAIN;
-  if (!publicDomain) return;
+// The one browser origin the gateway is told to trust.
+const PROXY_ORIGIN = process.env.RAILWAY_PUBLIC_DOMAIN
+  ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
+  : GATEWAY_TARGET;
 
-  const origin = `https://${publicDomain}`;
+async function syncAllowedOrigins() {
   const result = await runCmd(
     OPENCLAW_NODE,
     clawArgs([
@@ -160,11 +178,11 @@ async function syncAllowedOrigins() {
       "set",
       "--json",
       "gateway.controlUi.allowedOrigins",
-      JSON.stringify([origin]),
+      JSON.stringify([PROXY_ORIGIN]),
     ]),
   );
   if (result.code === 0) {
-    log.info("gateway", `set allowedOrigins to [${origin}]`);
+    log.info("gateway", `set allowedOrigins to [${PROXY_ORIGIN}]`);
   } else {
     log.warn("gateway", `failed to set allowedOrigins (exit=${result.code})`);
   }
@@ -172,18 +190,54 @@ async function syncAllowedOrigins() {
 
 let gatewayProc = null;
 let gatewayStarting = null;
+let gatewayPaused = false;
+let gatewayRestartDelayMs = 2000;
 let shuttingDown = false;
+
+// Existing state is migrated once per process, before the first gateway start.
+// Freshly onboarded state is already current.
+let statePreparation = null;
+let statePreparationError = null;
+let statePrepared = !isConfigured();
+
+async function ensureStatePrepared() {
+  if (statePrepared) return;
+  if (statePreparationError) throw statePreparationError;
+  statePreparation ??= prepareState({
+    stateDir: STATE_DIR,
+    workspaceDir: WORKSPACE_DIR,
+    configFile: configPath(),
+    runCmd,
+    runClaw: (args) => runCmd(OPENCLAW_NODE, clawArgs(args)),
+    nodeBin: OPENCLAW_NODE,
+    log,
+  }).then(
+    () => {
+      statePrepared = true;
+    },
+    (err) => {
+      statePreparationError = err;
+      log.error("upgrade", `${err.message}\nThe gateway will not start. Fix the cause and redeploy.`);
+      throw err;
+    },
+  );
+  await statePreparation;
+}
 
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
+const GATEWAY_READY_TIMEOUT_MS = 180_000;
+
 async function waitForGatewayReady(opts = {}) {
-  const timeoutMs = opts.timeoutMs ?? 60_000;
+  const timeoutMs = opts.timeoutMs ?? GATEWAY_READY_TIMEOUT_MS;
   const start = Date.now();
   const endpoints = ["/openclaw", "/openclaw", "/", "/health"];
 
   while (Date.now() - start < timeoutMs) {
+    // The exit handler schedules the next attempt.
+    if (!gatewayProc) return false;
     for (const endpoint of endpoints) {
       try {
         const res = await fetch(`${GATEWAY_TARGET}${endpoint}`, {
@@ -215,9 +269,6 @@ async function startGateway() {
   fs.mkdirSync(STATE_DIR, { recursive: true });
   fs.mkdirSync(WORKSPACE_DIR, { recursive: true });
 
-  const stopResult = await runCmd(OPENCLAW_NODE, clawArgs(["gateway", "stop"]));
-  log.info("gateway", `stop existing gateway exit=${stopResult.code}`);
-
   const args = [
     "gateway",
     "run",
@@ -233,13 +284,23 @@ async function startGateway() {
   ];
 
   gatewayProc = childProcess.spawn(OPENCLAW_NODE, clawArgs(args), {
-    stdio: "inherit",
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
       ...process.env,
       OPENCLAW_STATE_DIR: STATE_DIR,
       OPENCLAW_WORKSPACE_DIR: WORKSPACE_DIR,
     },
   });
+
+  for (const [source, target] of [
+    [gatewayProc.stdout, process.stdout],
+    [gatewayProc.stderr, process.stderr],
+  ]) {
+    readline.createInterface({ input: source }).on("line", (line) => {
+      target.write(`${line}\n`);
+      recordLogLine(stripVTControlCharacters(line));
+    });
+  }
 
   const safeArgs = args.map((arg, i) =>
     args[i - 1] === "--token" ? "[REDACTED]" : arg
@@ -257,30 +318,35 @@ async function startGateway() {
   gatewayProc.on("exit", (code, signal) => {
     log.error("gateway", `exited code=${code} signal=${signal}`);
     gatewayProc = null;
-    if (!shuttingDown && isConfigured()) {
-      log.info("gateway", "scheduling auto-restart in 2s...");
+    if (!shuttingDown && !gatewayPaused && isConfigured()) {
+      const delay = gatewayRestartDelayMs;
+      gatewayRestartDelayMs = Math.min(delay * 2, 60_000);
+      log.info("gateway", `scheduling auto-restart in ${delay / 1000}s...`);
       setTimeout(() => {
         if (!shuttingDown && !gatewayProc && isConfigured()) {
           ensureGatewayRunning().catch((err) => {
             log.error("gateway", `auto-restart failed: ${err.message}`);
           });
         }
-      }, 2000);
+      }, delay);
     }
   });
 }
 
 async function ensureGatewayRunning() {
   if (!isConfigured()) return { ok: false, reason: "not configured" };
+  if (gatewayPaused) return { ok: false, reason: "paused for maintenance" };
   if (gatewayProc) return { ok: true };
   if (!gatewayStarting) {
     gatewayStarting = (async () => {
+      await ensureStatePrepared();
       await syncAllowedOrigins();
       await startGateway();
-      const ready = await waitForGatewayReady({ timeoutMs: 60_000 });
+      const ready = await waitForGatewayReady();
       if (!ready) {
-        throw new Error("Gateway did not become ready in time");
+        throw new Error("Gateway did not become ready");
       }
+      gatewayRestartDelayMs = 2000;
     })().finally(() => {
       gatewayStarting = null;
     });
@@ -297,23 +363,41 @@ function isGatewayReady() {
   return gatewayProc !== null && gatewayStarting === null;
 }
 
+async function stopGateway() {
+  const proc = gatewayProc;
+  if (!proc) return;
+  const exited = new Promise((resolve) => proc.once("exit", resolve));
+  proc.kill("SIGTERM");
+  const killTimer = setTimeout(() => proc.kill("SIGKILL"), 10_000);
+  await exited;
+  clearTimeout(killTimer);
+}
+
 async function restartGateway() {
-  if (gatewayProc) {
-    try {
-      gatewayProc.kill("SIGTERM");
-    } catch (err) {
-      log.warn("gateway", `kill error: ${err.message}`);
-    }
-    await sleep(750);
-    gatewayProc = null;
-  }
+  await stopGateway();
   return ensureGatewayRunning();
+}
+
+// The gateway holds exclusive ownership of the state directory while it runs,
+// so anything that repairs or copies state needs it out of the way.
+async function withGatewayPaused(fn) {
+  await gatewayStarting?.catch(() => {});
+  gatewayPaused = true;
+  try {
+    await stopGateway();
+    return await fn();
+  } finally {
+    gatewayPaused = false;
+    ensureGatewayRunning().catch((err) => {
+      log.error("gateway", `restart after maintenance failed: ${err.message}`);
+    });
+  }
 }
 
 const setupRateLimiter = {
   attempts: new Map(),
   windowMs: 60_000,
-  maxAttempts: 50,
+  maxAttempts: 10,
   cleanupInterval: setInterval(function () {
     const now = Date.now();
     for (const [ip, data] of setupRateLimiter.attempts) {
@@ -324,16 +408,66 @@ const setupRateLimiter = {
   }, 60_000),
 
   isRateLimited(ip) {
+    const data = this.attempts.get(ip);
+    return (
+      data !== undefined &&
+      Date.now() - data.windowStart <= this.windowMs &&
+      data.count >= this.maxAttempts
+    );
+  },
+
+  recordFailure(ip) {
     const now = Date.now();
     const data = this.attempts.get(ip);
     if (!data || now - data.windowStart > this.windowMs) {
       this.attempts.set(ip, { windowStart: now, count: 1 });
-      return false;
+    } else {
+      data.count++;
     }
-    data.count++;
-    return data.count > this.maxAttempts;
   },
 };
+
+// Behind Railway every connection comes from its proxy, which reports the
+// visitor in X-Real-IP. Anywhere else a visitor could fake that header.
+const ON_RAILWAY = Boolean(process.env.RAILWAY_ENVIRONMENT_ID);
+
+function clientIp(req) {
+  return (
+    (ON_RAILWAY && req.headers["x-real-ip"]) ||
+    req.socket?.remoteAddress ||
+    "unknown"
+  );
+}
+
+// Returns "ok", "limited" (too many wrong passwords from this visitor),
+// "wrong", or "missing" when the request carries no password at all.
+function checkSetupPassword(req) {
+  const [scheme, encoded] = (req.headers.authorization || "").split(" ");
+  if (!SETUP_PASSWORD || scheme !== "Basic" || !encoded) return "missing";
+  const ip = clientIp(req);
+  if (setupRateLimiter.isRateLimited(ip)) return "limited";
+  const decoded = Buffer.from(encoded, "base64").toString("utf8");
+  const idx = decoded.indexOf(":");
+  const password = idx >= 0 ? decoded.slice(idx + 1) : "";
+  const passwordHash = crypto.createHash("sha256").update(password).digest();
+  const expectedHash = crypto.createHash("sha256").update(SETUP_PASSWORD).digest();
+  if (crypto.timingSafeEqual(passwordHash, expectedHash)) return "ok";
+  setupRateLimiter.recordFailure(ip);
+  return "wrong";
+}
+
+// Browsers attach a remembered password to requests that other websites
+// trigger, so a valid password alone doesn't show the owner meant to send it.
+function isCrossSite(req) {
+  const site = req.headers["sec-fetch-site"];
+  if (site) return site !== "same-origin" && site !== "none";
+  return req.headers.origin !== undefined && !isOwnOrigin(req);
+}
+
+function isOwnOrigin(req) {
+  const { origin, host } = req.headers;
+  return URL.canParse(origin) && new URL(origin).host === host;
+}
 
 function requireSetupAuth(req, res, next) {
   if (!SETUP_PASSWORD) {
@@ -345,37 +479,47 @@ function requireSetupAuth(req, res, next) {
       );
   }
 
-  const ip = req.ip || req.socket?.remoteAddress || "unknown";
-  if (setupRateLimiter.isRateLimited(ip)) {
+  // These pages hold admin controls, so no other site may embed them.
+  res.set("X-Frame-Options", "DENY");
+
+  const result = checkSetupPassword(req);
+  if (result === "limited") {
     return res.status(429).type("text/plain").send("Too many requests. Try again later.");
   }
-
-  const header = req.headers.authorization || "";
-  const [scheme, encoded] = header.split(" ");
-  if (scheme !== "Basic" || !encoded) {
+  if (result !== "ok") {
     res.set("WWW-Authenticate", 'Basic realm="OpenClaw Setup"');
     return res.status(401).send("Auth required");
-  }
-  const decoded = Buffer.from(encoded, "base64").toString("utf8");
-  const idx = decoded.indexOf(":");
-  const password = idx >= 0 ? decoded.slice(idx + 1) : "";
-  const passwordHash = crypto.createHash("sha256").update(password).digest();
-  const expectedHash = crypto.createHash("sha256").update(SETUP_PASSWORD).digest();
-  const isValid = crypto.timingSafeEqual(passwordHash, expectedHash);
-  if (!isValid) {
-    res.set("WWW-Authenticate", 'Basic realm="OpenClaw Setup"');
-    return res.status(401).send("Invalid password");
   }
   return next();
 }
 
 const app = express();
 app.disable("x-powered-by");
-app.use(express.json({ limit: "1mb" }));
+app.use("/setup/api", (req, res, next) => {
+  if (isCrossSite(req)) {
+    return res.status(403).json({ ok: false, error: "Cross-site request refused" });
+  }
+  return next();
+});
+// Only the wrapper's own API: parsing consumes the body, so a parsed request
+// could no longer be proxied to the gateway.
+app.use("/setup/api", express.json({ limit: "1mb" }));
 
 app.get("/styles.css", (_req, res) => {
   res.sendFile(path.join(process.cwd(), "src", "public", "styles.css"));
 });
+
+for (const [route, file] of [
+  ["alpine.js", "alpinejs/dist/cdn.min.js"],
+  ["xterm.js", "@xterm/xterm/lib/xterm.js"],
+  ["xterm.css", "@xterm/xterm/css/xterm.css"],
+  ["addon-fit.js", "@xterm/addon-fit/lib/addon-fit.js"],
+  ["addon-web-links.js", "@xterm/addon-web-links/lib/addon-web-links.js"],
+]) {
+  app.get(`/setup/vendor/${route}`, (_req, res) => {
+    res.sendFile(path.join(NODE_MODULES, file));
+  });
+}
 
 app.get("/healthz", async (_req, res) => {
   let gateway = "unconfigured";
@@ -408,6 +552,7 @@ app.get("/setup/healthz", async (_req, res) => {
     gatewayRunning,
     gatewayStarting: starting,
     gatewayReachable,
+    upgradeError: statePreparationError !== null,
   });
 });
 
@@ -460,7 +605,7 @@ app.get("/setup/api/status", requireSetupAuth, async (_req, res) => {
     {
       value: "moonshot",
       label: "Moonshot AI",
-      hint: "Kimi K2 + Kimi Code",
+      hint: "Kimi + Kimi Code",
       options: [
         { value: "moonshot-api-key", label: "Moonshot AI API key" },
         { value: "kimi-code-api-key", label: "Kimi Code API key" },
@@ -468,35 +613,28 @@ app.get("/setup/api/status", requireSetupAuth, async (_req, res) => {
     },
     {
       value: "zai",
-      label: "Z.AI (GLM 4.7)",
+      label: "Z.AI (GLM)",
       hint: "API key",
-      options: [{ value: "zai-api-key", label: "Z.AI (GLM 4.7) API key" }],
+      options: [{ value: "zai-api-key", label: "Z.AI API key" }],
     },
     {
       value: "minimax",
       label: "MiniMax",
-      hint: "M2.1 (recommended)",
-      options: [
-        { value: "minimax-api", label: "MiniMax M2.1" },
-        { value: "minimax-api-lightning", label: "MiniMax M2.1 Lightning" },
-      ],
+      hint: "API key",
+      options: [{ value: "minimax-global-api", label: "MiniMax API key" }],
     },
     {
       value: "qwen",
       label: "Qwen",
-      hint: "OAuth",
-      options: [{ value: "qwen-portal", label: "Qwen OAuth" }],
+      hint: "API key",
+      options: [{ value: "qwen-standard-api-key", label: "Qwen Cloud API key" }],
     },
     {
       value: "copilot",
       label: "Copilot",
-      hint: "GitHub + local proxy",
+      hint: "GitHub token",
       options: [
-        {
-          value: "github-copilot",
-          label: "GitHub Copilot (GitHub device login)",
-        },
-        { value: "copilot-proxy", label: "Copilot Proxy (local)" },
+        { value: "github-copilot", label: "GitHub Copilot (OAuth token)" },
       ],
     },
     {
@@ -525,6 +663,22 @@ app.get("/setup/api/status", requireSetupAuth, async (_req, res) => {
   });
 });
 
+const AUTH_CHOICE_FLAGS = {
+  "openai-api-key": "--openai-api-key",
+  apiKey: "--anthropic-api-key",
+  "gemini-api-key": "--gemini-api-key",
+  "openrouter-api-key": "--openrouter-api-key",
+  "ai-gateway-api-key": "--ai-gateway-api-key",
+  "moonshot-api-key": "--moonshot-api-key",
+  "kimi-code-api-key": "--kimi-code-api-key",
+  "zai-api-key": "--zai-api-key",
+  "minimax-global-api": "--minimax-api-key",
+  "qwen-standard-api-key": "--modelstudio-standard-api-key",
+  "github-copilot": "--github-copilot-token",
+  "synthetic-api-key": "--synthetic-api-key",
+  "opencode-zen": "--opencode-zen-api-key",
+};
+
 function buildOnboardArgs(payload) {
   const args = [
     "onboard",
@@ -551,25 +705,10 @@ function buildOnboardArgs(payload) {
     args.push("--auth-choice", payload.authChoice);
 
     const secret = (payload.authSecret || "").trim();
-    const map = {
-      "openai-api-key": "--openai-api-key",
-      apiKey: "--anthropic-api-key",
-      "openrouter-api-key": "--openrouter-api-key",
-      "ai-gateway-api-key": "--ai-gateway-api-key",
-      "moonshot-api-key": "--moonshot-api-key",
-      "kimi-code-api-key": "--kimi-code-api-key",
-      "gemini-api-key": "--gemini-api-key",
-      "zai-api-key": "--zai-api-key",
-      "minimax-api": "--minimax-api-key",
-      "minimax-api-lightning": "--minimax-api-key",
-      "synthetic-api-key": "--synthetic-api-key",
-      "opencode-zen": "--opencode-zen-api-key",
-    };
-    const flag = map[payload.authChoice];
+    const flag = AUTH_CHOICE_FLAGS[payload.authChoice];
     if (flag && secret) {
       args.push(flag, secret);
     }
-
   }
 
   return args;
@@ -587,38 +726,24 @@ function runCmd(cmd, args, opts = {}) {
     });
 
     let out = "";
-    proc.stdout?.on("data", (d) => (out += d.toString("utf8")));
+    let stdout = "";
+    proc.stdout?.on("data", (d) => {
+      out += d.toString("utf8");
+      stdout += d.toString("utf8");
+    });
     proc.stderr?.on("data", (d) => (out += d.toString("utf8")));
 
     proc.on("error", (err) => {
       out += `\n[spawn error] ${String(err)}\n`;
-      resolve({ code: 127, output: out });
+      resolve({ code: 127, output: out, stdout });
     });
 
-    proc.on("close", (code) => resolve({ code: code ?? 0, output: out }));
+    proc.on("close", (code) => resolve({ code: code ?? 1, output: out, stdout }));
   });
 }
 
-const VALID_AUTH_CHOICES = [
-  "openai-api-key",
-  "apiKey",
-  "gemini-api-key",
-  "openrouter-api-key",
-  "ai-gateway-api-key",
-  "moonshot-api-key",
-  "kimi-code-api-key",
-  "zai-api-key",
-  "minimax-api",
-  "minimax-api-lightning",
-  "qwen-portal",
-  "github-copilot",
-  "copilot-proxy",
-  "synthetic-api-key",
-  "opencode-zen",
-];
-
 function validatePayload(payload) {
-if (payload.authChoice && !VALID_AUTH_CHOICES.includes(payload.authChoice)) {
+  if (payload.authChoice && !Object.hasOwn(AUTH_CHOICE_FLAGS, payload.authChoice)) {
     return `Invalid authChoice: ${payload.authChoice}`;
   }
   const stringFields = [
@@ -667,17 +792,6 @@ app.post("/setup/api/run", requireSetupAuth, async (req, res) => {
     if (ok) {
       extra += "\n[setup] Configuring gateway settings...\n";
 
-      const allowInsecureResult = await runCmd(
-        OPENCLAW_NODE,
-        clawArgs([
-          "config",
-          "set",
-          "gateway.controlUi.allowInsecureAuth",
-          "true",
-        ]),
-      );
-      extra += `[config] gateway.controlUi.allowInsecureAuth=true exit=${allowInsecureResult.code}\n`;
-
       const tokenResult = await runCmd(
         OPENCLAW_NODE,
         clawArgs([
@@ -710,6 +824,14 @@ app.post("/setup/api/run", requireSetupAuth, async (req, res) => {
         extra += `[models set] exit=${modelResult.code}\n${modelResult.output || ""}`;
       }
 
+      async function installPlugin(name) {
+        const result = await runCmd(
+          OPENCLAW_NODE,
+          clawArgs(["plugins", "install", `@openclaw/${name}`]),
+        );
+        return `\n[${name} plugin] exit=${result.code}\n${result.output || "(no output)"}`;
+      }
+
       async function configureChannel(name, cfgObj) {
         const set = await runCmd(
           OPENCLAW_NODE,
@@ -737,20 +859,22 @@ app.post("/setup/api/run", requireSetupAuth, async (req, res) => {
           dmPolicy: "pairing",
           botToken: payload.telegramToken.trim(),
           groupPolicy: "open",
-          streamMode: "partial",
+          streaming: { mode: "partial" },
         });
       }
 
       if (payload.discordToken?.trim()) {
+        extra += await installPlugin("discord");
         extra += await configureChannel("discord", {
           enabled: true,
           token: payload.discordToken.trim(),
           groupPolicy: "open",
-          dm: { policy: "pairing" },
+          dmPolicy: "pairing",
         });
       }
 
       if (payload.slackBotToken?.trim() || payload.slackAppToken?.trim()) {
+        extra += await installPlugin("slack");
         extra += await configureChannel("slack", {
           enabled: true,
           botToken: payload.slackBotToken?.trim() || undefined,
@@ -788,7 +912,7 @@ app.get("/setup/api/debug", requireSetupAuth, async (_req, res) => {
       stateDir: STATE_DIR,
       workspaceDir: WORKSPACE_DIR,
       configPath: configPath(),
-      gatewayTokenFromEnv: Boolean(process.env.OPENCLAW_GATEWAY_TOKEN?.trim()),
+      gatewayTokenFromEnv: GATEWAY_TOKEN_FROM_ENV,
       gatewayTokenPersisted: fs.existsSync(
         path.join(STATE_DIR, "gateway.token"),
       ),
@@ -821,7 +945,9 @@ app.post("/setup/api/pairing/approve", requireSetupAuth, async (req, res) => {
 
 app.post("/setup/api/reset", requireSetupAuth, async (_req, res) => {
   try {
-    fs.rmSync(configPath(), { force: true });
+    await withGatewayPaused(() => fs.rmSync(configPath(), { force: true }));
+    statePrepared = true;
+    statePreparationError = null;
     res
       .type("text/plain")
       .send("OK - deleted config file. You can rerun setup now.");
@@ -832,41 +958,47 @@ app.post("/setup/api/reset", requireSetupAuth, async (_req, res) => {
 
 app.post("/setup/api/doctor", requireSetupAuth, async (_req, res) => {
   const args = ["doctor", "--non-interactive", "--repair"];
-  const result = await runCmd(OPENCLAW_NODE, clawArgs(args));
+  const result = await withGatewayPaused(() =>
+    runCmd(OPENCLAW_NODE, clawArgs(args)),
+  );
   return res.status(result.code === 0 ? 200 : 500).json({
     ok: result.code === 0,
     output: result.output,
   });
 });
 
-app.get("/setup/api/devices", requireSetupAuth, async (_req, res) => {
+async function listDevices() {
   const args = ["devices", "list", "--json", "--token", OPENCLAW_GATEWAY_TOKEN];
   const result = await runCmd(OPENCLAW_NODE, clawArgs(args));
-  log.info("devices", `list exit=${result.code} output=${result.output}`);
+  log.info("devices", `list exit=${result.code}`);
+  let data = null;
   try {
-    const jsonMatch = result.output.match(/(\{[\s\S]*\}|\[[\s\S]*\])\s*$/);
-    if (!jsonMatch) {
-      log.warn("devices", "no JSON found in output");
-      return res.json({ ok: result.code === 0, raw: result.output });
-    }
-    const data = JSON.parse(jsonMatch[1]);
-    log.info("devices", `parsed keys=${Object.keys(data)} pending=${JSON.stringify(data.pending)} paired=${JSON.stringify(data.paired)}`);
-    return res.json({ ok: true, data, raw: result.output });
-  } catch (parseErr) {
-    log.warn("devices", `JSON parse failed: ${parseErr.message}`);
-    return res.json({ ok: result.code === 0, raw: result.output });
+    data = JSON.parse(result.stdout);
+  } catch (err) {
+    log.warn("devices", `JSON parse failed: ${err.message}`);
   }
+  return { ok: result.code === 0, data, raw: result.output };
+}
+
+app.get("/setup/api/devices", requireSetupAuth, async (_req, res) => {
+  return res.json(await listDevices());
 });
 
 app.post("/setup/api/devices/approve", requireSetupAuth, async (req, res) => {
-  const { requestId } = req.body || {};
-  const args = ["devices", "approve"];
-  if (requestId) {
-    args.push(String(requestId));
-  } else {
-    args.push("--latest");
+  let { requestId } = req.body || {};
+  if (!requestId) {
+    // `devices approve --latest` only previews, so resolve the ID here.
+    const { data } = await listDevices();
+    const newest = (data?.pending ?? []).toSorted((a, b) => b.ts - a.ts)[0];
+    if (!newest) {
+      return res.status(404).json({ ok: false, error: "No pending requests" });
+    }
+    requestId = newest.requestId;
   }
-  args.push("--token", OPENCLAW_GATEWAY_TOKEN);
+  const args = [
+    "devices", "approve", String(requestId),
+    "--token", OPENCLAW_GATEWAY_TOKEN,
+  ];
   const result = await runCmd(OPENCLAW_NODE, clawArgs(args));
   return res
     .status(result.code === 0 ? 200 : 500)
@@ -902,31 +1034,25 @@ app.get("/setup/api/export", requireSetupAuth, async (_req, res) => {
       return res.status(404).json({ ok: false, error: "No data directories found to export." });
     }
 
-    const zipArgs = ["-r", "-P", SETUP_PASSWORD, tmpZip, ...dirsToExport];
-    const result = await runCmd("zip", zipArgs);
+    // Installed plugin packages and caches: large, and reinstalled on demand.
+    // -y because plugins link to the OpenClaw install itself.
+    const stateName = path.basename(STATE_DIR);
+    const excluded = ["npm", "npm-runtime", "plugin-runtime-deps", "tmp"].map(
+      (dir) => `*${stateName}/${dir}/*`,
+    );
+    const zipArgs = [
+      "-qry", "-P", SETUP_PASSWORD, tmpZip, ...dirsToExport, "-x", ...excluded,
+    ];
+    const result = await withGatewayPaused(() => runCmd("zip", zipArgs));
 
     if (result.code !== 0 || !fs.existsSync(tmpZip)) {
       return res.status(500).json({ ok: false, error: "Failed to create export archive.", output: result.output });
     }
 
-    const stat = fs.statSync(tmpZip);
-    res.set({
-      "Content-Type": "application/zip",
-      "Content-Disposition": `attachment; filename="${zipName}"`,
-      "Content-Length": String(stat.size),
-    });
-
-    const stream = fs.createReadStream(tmpZip);
-    stream.pipe(res);
-    stream.on("end", () => {
-      try { fs.rmSync(tmpZip, { force: true }); } catch {}
-    });
-    stream.on("error", (err) => {
-      log.error("export", `stream error: ${err.message}`);
-      try { fs.rmSync(tmpZip, { force: true }); } catch {}
-      if (!res.headersSent) {
-        res.status(500).json({ ok: false, error: "Stream error during export." });
-      }
+    // Runs once the download finishes or the browser gives up on it.
+    res.download(tmpZip, zipName, (err) => {
+      fs.rmSync(tmpZip, { force: true });
+      if (err) log.warn("export", `download did not finish: ${err.message}`);
     });
   } catch (err) {
     try { fs.rmSync(tmpZip, { force: true }); } catch {}
@@ -984,19 +1110,6 @@ app.get("/tui", requireSetupAuth, (_req, res) => {
 });
 
 let activeTuiSession = null;
-
-function verifyTuiAuth(req) {
-  if (!SETUP_PASSWORD) return false;
-  const header = req.headers.authorization || "";
-  const [scheme, encoded] = header.split(" ");
-  if (scheme !== "Basic" || !encoded) return false;
-  const decoded = Buffer.from(encoded, "base64").toString("utf8");
-  const idx = decoded.indexOf(":");
-  const password = idx >= 0 ? decoded.slice(idx + 1) : "";
-  const passwordHash = crypto.createHash("sha256").update(password).digest();
-  const expectedHash = crypto.createHash("sha256").update(SETUP_PASSWORD).digest();
-  return crypto.timingSafeEqual(passwordHash, expectedHash);
-}
 
 function createTuiWebSocketServer(httpServer) {
   const wss = new WebSocketServer({ noServer: true });
@@ -1137,47 +1250,50 @@ proxy.on("error", (err, _req, res) => {
   }
 });
 
-const PROXY_ORIGIN = process.env.RAILWAY_PUBLIC_DOMAIN
-  ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}`
-  : GATEWAY_TARGET;
+// Custom domains are not in allowedOrigins, so same-origin requests are mapped
+// to the origin that is. Foreign origins pass through for the gateway to reject.
+function mapOrigin(proxyReq, req) {
+  if (isOwnOrigin(req)) proxyReq.setHeader("Origin", PROXY_ORIGIN);
+}
 
-proxy.on("proxyReq", (proxyReq, req, res) => {
-  if (!req.url?.startsWith("/hooks/")) {
+// The gateway token grants full admin access, so it is only attached for callers
+// who proved they know SETUP_PASSWORD. Everyone else (webhooks, paired apps, API
+// clients) is proxied as-is and authenticated by the gateway itself.
+// WebSocket clients authenticate inside the connection, not with a header.
+proxy.on("proxyReq", (proxyReq, req) => {
+  if (req.hasSetupPassword && !isCrossSite(req)) {
     proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
   }
-  proxyReq.setHeader("Origin", PROXY_ORIGIN);
+  mapOrigin(proxyReq, req);
+});
+proxy.on("proxyReqWs", mapOrigin);
+
+// The fragment hands the token to the Control UI without it reaching any
+// server or proxy log.
+app.get("/openclaw", requireSetupAuth, (_req, res, next) => {
+  if (!isConfigured() || !isGatewayReady()) return next();
+  res.set("Cache-Control", "no-store");
+  return res.redirect(`/#token=${OPENCLAW_GATEWAY_TOKEN}`);
 });
 
-proxy.on("proxyReqWs", (proxyReq, req, socket, options, head) => {
-  proxyReq.setHeader("Authorization", `Bearer ${OPENCLAW_GATEWAY_TOKEN}`);
-  proxyReq.setHeader("Origin", PROXY_ORIGIN);
-});
+app.use((req, res) => {
+  const result = checkSetupPassword(req);
+  if (result === "limited") {
+    return res.status(429).type("text/plain").send("Too many requests. Try again later.");
+  }
+  req.hasSetupPassword = result === "ok";
 
-app.use(async (req, res) => {
   if (!isConfigured() && !req.path.startsWith("/setup")) {
     return res.redirect("/setup");
   }
 
-  if (isConfigured()) {
-    if (!isGatewayReady()) {
-      try {
-        await ensureGatewayRunning();
-      } catch {
-        return res
-          .status(503)
-          .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
-      }
-
-      if (!isGatewayReady()) {
-        return res
-          .status(503)
-          .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
-      }
-    }
-  }
-
-  if (req.path === "/openclaw" && !req.query.token) {
-    return res.redirect(`/openclaw?token=${OPENCLAW_GATEWAY_TOKEN}`);
+  // Boot and the exit handler own (re)starts, which can take minutes when old
+  // state is migrated, so requests are not held open for them.
+  if (!isGatewayReady()) {
+    return res
+      .status(503)
+      .set("Retry-After", "5")
+      .sendFile(path.join(process.cwd(), "src", "public", "loading.html"));
   }
 
   return proxy.web(req, res, { target: GATEWAY_TARGET });
@@ -1190,56 +1306,7 @@ const server = app.listen(PORT, () => {
   log.info("wrapper", `configured: ${isConfigured()}`);
 
   if (isConfigured()) {
-    (async () => {
-      try {
-        log.info("wrapper", "running openclaw doctor --fix...");
-        const dr = await runCmd(OPENCLAW_NODE, clawArgs(["doctor", "--fix"]));
-        log.info("wrapper", `doctor --fix exit=${dr.code}`);
-        if (dr.output) log.info("wrapper", dr.output);
-      } catch (err) {
-        log.warn("wrapper", `doctor --fix failed: ${err.message}`);
-      }
-
-      // ── Ensure acpx plugin is enabled ──────────────────────────
-      // The bundled acpx plugin should be enabled via plugins.entries,
-      // NOT via plugins.allow (which can cause config validation bugs
-      // per openclaw/openclaw#52831).
-      try {
-        const cfgPath = configPath();
-        if (fs.existsSync(cfgPath)) {
-          const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-          const plugins = cfg.plugins || {};
-
-          // Remove plugins.allow to avoid bug #52831
-          if (plugins.allow && plugins.allow.length > 0) {
-            delete plugins.allow;
-            log.info("wrapper", "removed plugins.allow to avoid config validation bug");
-          }
-
-          // Enable acpx via plugins.entries
-          const entries = plugins.entries || {};
-          const acpx = entries.acpx || {};
-          if (!acpx.enabled) {
-            acpx.enabled = true;
-            acpx.config = acpx.config || {};
-            acpx.config.permissionMode = acpx.config.permissionMode || "auto-approve";
-            entries.acpx = acpx;
-            plugins.entries = entries;
-            cfg.plugins = plugins;
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-            log.info("wrapper", "enabled acpx plugin via plugins.entries.acpx");
-          } else {
-            cfg.plugins = plugins;
-            fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
-            log.info("wrapper", "acpx plugin already enabled");
-          }
-        }
-      } catch (err) {
-        log.warn("wrapper", `failed to configure acpx plugin: ${err.message}`);
-      }
-
-      await ensureGatewayRunning();
-    })().catch((err) => {
+    ensureGatewayRunning().catch((err) => {
       log.error("wrapper", `failed to start gateway at boot: ${err.message}`);
     });
   }
@@ -1247,46 +1314,37 @@ const server = app.listen(PORT, () => {
 
 const tuiWss = createTuiWebSocketServer(server);
 
-server.on("upgrade", async (req, socket, head) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+function refuseUpgrade(socket, status, headers = "") {
+  socket.end(`HTTP/1.1 ${status}\r\n${headers}Connection: close\r\n\r\n`);
+}
 
-  if (url.pathname === "/tui/ws") {
-    if (!ENABLE_WEB_TUI) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
+server.on("upgrade", (req, socket, head) => {
+  if (req.url.split("?")[0] === "/tui/ws") {
+    if (!ENABLE_WEB_TUI || isCrossSite(req)) {
+      return refuseUpgrade(socket, "403 Forbidden");
     }
-
-    if (!verifyTuiAuth(req)) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"OpenClaw TUI\"\r\n\r\n");
-      socket.destroy();
-      return;
+    const result = checkSetupPassword(req);
+    if (result === "limited") {
+      return refuseUpgrade(socket, "429 Too Many Requests");
     }
-
-    if (activeTuiSession) {
-      socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
-      socket.destroy();
-      return;
+    if (result !== "ok") {
+      return refuseUpgrade(
+        socket,
+        "401 Unauthorized",
+        'WWW-Authenticate: Basic realm="OpenClaw TUI"\r\n',
+      );
     }
+    if (activeTuiSession) return refuseUpgrade(socket, "409 Conflict");
 
-    tuiWss.handleUpgrade(req, socket, head, (ws) => {
+    return tuiWss.handleUpgrade(req, socket, head, (ws) => {
       tuiWss.emit("connection", ws, req);
     });
-    return;
   }
 
-  if (!isConfigured()) {
-    socket.destroy();
-    return;
+  if (!isGatewayReady()) {
+    return refuseUpgrade(socket, "503 Service Unavailable");
   }
-  try {
-    await ensureGatewayRunning();
-  } catch (err) {
-    log.warn("websocket", `gateway not ready: ${err.message}`);
-    socket.destroy();
-    return;
-  }
-  proxy.ws(req, socket, head, { target: GATEWAY_TARGET });
+  return proxy.ws(req, socket, head, { target: GATEWAY_TARGET });
 });
 
 async function gracefulShutdown(signal) {
@@ -1307,20 +1365,8 @@ async function gracefulShutdown(signal) {
 
   server.close();
 
-  if (gatewayProc) {
-    try {
-      gatewayProc.kill("SIGTERM");
-      await Promise.race([
-        new Promise((resolve) => gatewayProc.on("exit", resolve)),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
-      ]);
-      if (gatewayProc && !gatewayProc.killed) {
-        gatewayProc.kill("SIGKILL");
-      }
-    } catch (err) {
-      log.warn("wrapper", `error killing gateway: ${err.message}`);
-    }
-  }
+  // Cutting this short can leave the gateway's databases mid-write.
+  await stopGateway();
 
   process.exit(0);
 }

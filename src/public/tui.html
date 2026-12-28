@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>🦞 OpenClaw TUI</title>
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.min.css">
+  <link rel="stylesheet" href="/setup/vendor/xterm.css">
   <link rel="stylesheet" href="/styles.css">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -13,9 +13,7 @@
 <body class="tui-body">
   <div class="tui-header">
     <div class="tui-logo-section">
-      <picture>
-        <img src="https://raw.githubusercontent.com/openclaw/openclaw/main/docs/assets/openclaw-logo-text.png" alt="OpenClaw" class="tui-logo">
-      </picture>
+      <span class="logo-text logo-text-sm">🦞 OpenClaw</span>
       <span class="tui-label">Terminal</span>
     </div>
     <div id="status" class="tui-status">
@@ -43,9 +41,9 @@
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@xterm/addon-web-links@0.11.0/lib/addon-web-links.min.js"></script>
+  <script src="/setup/vendor/xterm.js"></script>
+  <script src="/setup/vendor/addon-fit.js"></script>
+  <script src="/setup/vendor/addon-web-links.js"></script>
   <script>
     const statusEl = document.getElementById('status');
     const errorOverlay = document.getElementById('error-overlay');

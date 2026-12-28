@@ -11,6 +11,22 @@ This template exposes your OpenClaw gateway to the public internet.
 - Review OpenClaw security guidance: <https://docs.openclaw.ai/gateway/security>
 - Use a strong `SETUP_PASSWORD`
 - If you only use chat channels, consider disabling public networking after setup
+- Upgrading an existing deployment? See [docs/OPENCLAW-VERSION-CONTROL.md](docs/OPENCLAW-VERSION-CONTROL.md) first
+
+## Requirements
+
+4 GB of memory (the gateway uses about 2.5 GB, and at 2 GB it is killed mid-chat) and a volume with at least 2 GB free.
+
+## Who Can Reach What
+
+- `/setup`, `/openclaw`, `/logs`, `/tui`: `SETUP_PASSWORD`
+- Everything else is proxied to the gateway, which does its own authentication. Webhooks and API clients send their own credentials; the wrapper adds the gateway token only for callers who signed in with `SETUP_PASSWORD`.
+
+The bot can run shell commands in its container without asking. Anyone allowed to message it can therefore reach whatever the container holds, including API keys and `SETUP_PASSWORD`, so keep channel allowlists short. To turn commands off, run this inside the container (it survives restarts); use `ask` instead of `deny` to approve each command yourself:
+
+```bash
+gosu openclaw openclaw config set tools.exec.mode deny
+```
 
 ## What You Get
 
@@ -113,13 +129,17 @@ docker run --rm -p 8080:8080 \
 ### Control UI says disconnected / auth error
 
 - Open `/setup` first, then click the OpenClaw UI link from there.
-- Approve pending devices in setup if pairing is required.
+- Approve the browser under Manage Devices in setup. Each new browser needs this once.
 
 ### 502 / gateway unavailable
 
 - Check `/healthz`
 - Run doctor from setup (`openclaw doctor --repair`)
 - Verify `/data` volume is mounted and writable
+
+### Gateway never starts after an upgrade
+
+- Check `/setup/healthz`. If `upgradeError` is true, the logs under `[upgrade]` say what OpenClaw rejected.
 
 ### Setup keeps resetting after redeploy
 

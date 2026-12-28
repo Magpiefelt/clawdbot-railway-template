@@ -23,6 +23,9 @@ npm start
 
 # Syntax check
 npm run lint
+
+# Tests: state upgrade logic, and the real server against a fake OpenClaw
+npm test
 ```
 
 ## Docker Build & Local Testing
@@ -54,7 +57,7 @@ open http://localhost:8080/setup  # password: test
 
 2. **Wrapper → Gateway** (localhost:18789 by default)
    - HTTP/WebSocket reverse proxy via `http-proxy`
-   - Automatically injects `Authorization: Bearer <token>` header
+   - Injects `Authorization: Bearer <token>` for callers who sent `SETUP_PASSWORD`
 
 ### Lifecycle States
 
@@ -63,17 +66,18 @@ open http://localhost:8080/setup  # password: test
    - User completes setup wizard → runs `openclaw onboard --non-interactive`
 
 2. **Configured**: `openclaw.json` exists
+   - Wrapper brings existing state up to date (`src/upgrade.js`), once per OpenClaw version
    - Wrapper spawns `openclaw gateway run` as child process
    - Waits for gateway to respond on multiple health endpoints
-   - Proxies all traffic with injected bearer token
+   - Proxies all traffic
 
 ### Key Files
 
 - **src/server.js** (main entry): Express wrapper, proxy setup, gateway lifecycle management, configuration persistence (server logic only - no inline HTML/CSS)
+- **src/upgrade.js**: Repairs and migrates on-disk OpenClaw state before the gateway starts. See `docs/OPENCLAW-VERSION-CONTROL.md`
 - **src/public/** (static assets for setup wizard):
-  - **setup.html**: Setup wizard HTML structure
+  - **setup.html**: Setup wizard HTML and client-side JS (Alpine.js, no build step)
   - **styles.css**: Setup wizard styling (extracted from inline styles)
-  - **setup-app.js**: Client-side JS for `/setup` wizard (vanilla JS, no build step)
 - **Dockerfile**: Single-stage build (installs OpenClaw via npm, installs wrapper deps)
 
 ### Environment Variables
@@ -95,18 +99,17 @@ open http://localhost:8080/setup  # password: test
 
 The wrapper manages a **two-layer auth scheme**:
 
-1. **Setup wizard auth**: Basic auth with `SETUP_PASSWORD` (src/server.js:190)
+1. **Setup wizard auth**: Basic auth with `SETUP_PASSWORD` (`requireSetupAuth`)
 2. **Gateway auth**: Bearer token (auto-generated or from `OPENCLAW_GATEWAY_TOKEN` env)
-   - Token is auto-injected into proxied requests (src/server.js:736, src/server.js:741)
-   - Persisted to `${STATE_DIR}/gateway.token` if not provided via env (src/server.js:25-48)
+   - Persisted to `${STATE_DIR}/gateway.token` if not provided via env
 
 ### Onboarding Process
 
-When the user runs setup (src/server.js:522-693):
+When the user runs setup:
 
 1. Calls `openclaw onboard --non-interactive` with user-selected auth provider
 2. Writes channel configs (Telegram/Discord/Slack) directly to `openclaw.json` via `openclaw config set --json`
-3. Force-sets gateway config to use token auth + loopback bind + allowInsecureAuth
+3. Force-sets gateway config to use token auth + loopback bind
 4. Spawns gateway process
 5. Waits for gateway readiness (polls multiple endpoints)
 
@@ -114,14 +117,12 @@ When the user runs setup (src/server.js:522-693):
 
 ### Gateway Token Injection
 
-The wrapper **always** injects the bearer token into proxied requests so browser clients don't need to know it:
+The gateway token grants full admin access, so it must never reach an unauthenticated caller:
 
-- HTTP requests: via `proxy.on("proxyReq")` event handler (src/server.js:736)
-- WebSocket upgrades: via `proxy.on("proxyReqWs")` event handler (src/server.js:741)
+- HTTP requests: the `proxyReq` handler adds it only when the request carries a valid `SETUP_PASSWORD`. Other requests are proxied unchanged and the gateway authenticates them.
+- Control UI: `/openclaw` requires `SETUP_PASSWORD`, then redirects to `/#token=...`. The UI authenticates its WebSocket with that token; nothing is injected into upgrades.
 
-**Important**: Token injection uses `http-proxy` event handlers (`proxyReq` and `proxyReqWs`) rather than direct `req.headers` modification. Direct header modification does not reliably work with WebSocket upgrades, causing intermittent `token_missing` or `token_mismatch` errors.
-
-This allows the Control UI at `/openclaw` to work without user authentication.
+New browsers also need a one-time device approval (Manage Devices in `/setup`).
 
 ## Common Development Tasks
 
@@ -134,14 +135,15 @@ This allows the Control UI at `/openclaw` to work without user authentication.
 ### Testing authentication
 
 - Setup wizard: Clear browser auth, verify Basic auth challenge
-- Gateway: Remove `Authorization` header injection (src/server.js:736) and verify requests fail
+- Gateway: `POST /tools/invoke` without credentials must return 401
 
 ### Debugging gateway startup
 
 Check logs for:
-- `[gateway] starting with command: ...` (src/server.js:142)
-- `[gateway] ready at <endpoint>` (src/server.js:100)
-- `[gateway] failed to become ready after 20000ms` (src/server.js:109)
+- `[gateway] starting with command: ...`
+- `[gateway] ready at <endpoint>`
+- `[gateway] failed to become ready after 180 seconds`
+- Gateway output is also on the `/logs` page
 
 If gateway doesn't start:
 - Verify `openclaw.json` exists and is valid JSON
@@ -150,20 +152,21 @@ If gateway doesn't start:
 
 ### Modifying onboarding args
 
-Edit `buildOnboardArgs()` (src/server.js:442-496) to add new CLI flags or auth providers.
+Edit `buildOnboardArgs()` to add new CLI flags or auth providers.
 
 ### Adding new channel types
 
 1. Add channel-specific fields to `/setup` HTML (src/public/setup.html)
 2. Add config-writing logic in `/setup/api/run` handler (src/server.js)
-3. Update client JS to collect the fields (src/public/setup-app.js)
+3. Update client JS to collect the fields (src/public/setup.html)
+4. Install the channel's plugin first if it is not bundled (Discord and Slack are not)
 
 ## Railway Deployment Notes
 
 - Template must mount a volume at `/data`
 - Must set `SETUP_PASSWORD` in Railway Variables
 - Public networking must be enabled (assigns `*.up.railway.app` domain)
-- OpenClaw is installed via `npm install -g openclaw@latest` during Docker build
+- OpenClaw is installed via npm at the version pinned in the Dockerfile
 
 ## Serena Semantic Coding
 
@@ -190,8 +193,11 @@ This avoids repeatedly reading large files and provides instant context about th
 
 1. **Gateway token must be stable across redeploys** → persisted to volume if not in env
 2. **Channels are written via `config set --json`, not `channels add`** → avoids CLI version incompatibilities
-3. **Gateway readiness check polls multiple endpoints** (`/openclaw`, `/`, `/health`) → some builds only expose certain routes (src/server.js:92)
-4. **Discord bots require MESSAGE CONTENT INTENT** → document this in setup wizard (src/server.js:295-298)
-5. **Gateway spawn inherits stdio** → logs appear in wrapper output (src/server.js:134)
-6. **WebSocket auth requires proxy event handlers** → Direct `req.headers` modification doesn't work for WebSocket upgrades with http-proxy; must use `proxyReqWs` event (src/server.js:741) to reliably inject Authorization header
-7. **Control UI requires allowInsecureAuth to bypass pairing** → Set `gateway.controlUi.allowInsecureAuth=true` during onboarding to prevent "disconnected (1008): pairing required" errors (GitHub issue #2284). Wrapper already handles bearer token auth, so device pairing is unnecessary.
+3. **Gateway readiness check polls multiple endpoints** (`/openclaw`, `/`, `/health`) → some builds only expose certain routes
+4. **Discord bots require MESSAGE CONTENT INTENT** → document this in setup wizard
+5. **Gateway output is piped through the wrapper** → it goes to the container logs and the `/logs` page
+6. **Only one process may own the state directory** → doctor, export and reset run through `withGatewayPaused()`; they fail or read inconsistent data while the gateway is up
+7. **`express.json()` is scoped to `/setup/api`** → parsing a body consumes it, and a proxied request would then hang
+8. **Browsers replay the saved Basic login on requests other sites trigger** → check `isCrossSite()` wherever the password grants something
+9. **Only boot and the gateway exit handler start the gateway** → requests get the loading page until it is ready
+10. **Workspace boot scripts edit `openclaw.json` on every boot** → they can re-add settings OpenClaw has retired; `normalizeConfig()` in src/upgrade.js removes them
