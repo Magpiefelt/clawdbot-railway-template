@@ -25,7 +25,7 @@ This template exposes your OpenClaw gateway to the public internet.
 The bot can run shell commands in its container without asking. Anyone allowed to message it can therefore reach whatever the container holds, including API keys and `SETUP_PASSWORD`, so keep channel allowlists short. To turn commands off, run this inside the container (it survives restarts); use `ask` instead of `deny` to approve each command yourself:
 
 ```bash
-openclaw config set tools.exec.mode deny
+gosu openclaw openclaw config set tools.exec.mode deny
 ```
 
 ## What You Get
