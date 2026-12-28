@@ -36,6 +36,14 @@ export function needsBridge(cfg, stateDir) {
   return !fs.existsSync(path.join(stateDir, "state", "openclaw.sqlite"));
 }
 
+function usesSandbox(cfg) {
+  const { defaults, entries = {}, list = [] } = cfg.agents ?? {};
+  return [defaults, ...Object.values(entries), ...list].some((agent) => {
+    const mode = agent?.sandbox?.mode;
+    return mode !== undefined && mode !== "off";
+  });
+}
+
 // Repairs config that this template and the workspace boot scripts wrote for
 // older releases. Mutates cfg and returns a description of each change.
 // `migrated` means an earlier boot already brought this state up to date.
@@ -59,6 +67,15 @@ export function normalizeConfig(
   if (migrated && exec?.mode && "ask" in exec) {
     delete exec.ask;
     changes.push("removed retired tools.exec.ask");
+  }
+
+  // config-patch.sh also sets exec.host to "sandbox" on every boot. OpenClaw
+  // refuses every command then unless a sandbox is configured, and this
+  // container has none. The owner chose to let the bot run commands here, so
+  // use "auto", which runs them in the container.
+  if (exec?.host === "sandbox" && !usesSandbox(cfg)) {
+    exec.host = "auto";
+    changes.push("set tools.exec.host auto (was sandbox, but none is configured)");
   }
 
   const plugins = (cfg.plugins ??= {});

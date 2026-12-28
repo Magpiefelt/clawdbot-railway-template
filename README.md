@@ -22,6 +22,12 @@ This template exposes your OpenClaw gateway to the public internet.
 - `/setup`, `/openclaw`, `/logs`, `/tui`: `SETUP_PASSWORD`
 - Everything else is proxied to the gateway, which does its own authentication. Webhooks and API clients send their own credentials; the wrapper adds the gateway token only for callers who signed in with `SETUP_PASSWORD`.
 
+The bot can run shell commands in its container without asking. Anyone allowed to message it can therefore reach whatever the container holds, including API keys and `SETUP_PASSWORD`, so keep channel allowlists short. To turn commands off, run this inside the container (it survives restarts); use `ask` instead of `deny` to approve each command yourself:
+
+```bash
+openclaw config set tools.exec.mode deny
+```
+
 ## What You Get
 
 - OpenClaw Gateway + Control UI at `/` and `/openclaw`

@@ -198,3 +198,20 @@ test("undoes what the workspace scripts re-add on every boot", () => {
   assert.ok(old.agents.defaults.heartbeat);
   assert.equal(old.tools.exec.ask, "off");
 });
+
+test("commands run in the container unless a sandbox is configured", () => {
+  const hostAfter = (agents) => {
+    const cfg = { agents, tools: { exec: { host: "sandbox" } } };
+    normalizeConfig(cfg);
+    return cfg.tools.exec.host;
+  };
+  assert.equal(hostAfter(undefined), "auto");
+  assert.equal(hostAfter({ defaults: { sandbox: { mode: "off" } } }), "auto");
+  assert.equal(hostAfter({ defaults: { sandbox: { mode: "all" } } }), "sandbox");
+  assert.equal(hostAfter({ entries: { main: { sandbox: { mode: "all" } } } }), "sandbox");
+  assert.equal(hostAfter({ list: [{ sandbox: { mode: "non-main" } }] }), "sandbox");
+
+  const node = { tools: { exec: { host: "node" } } };
+  normalizeConfig(node);
+  assert.equal(node.tools.exec.host, "node");
+});
